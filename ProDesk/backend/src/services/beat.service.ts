@@ -1,9 +1,10 @@
-
 import { pool } from "../config/database.js";
 import type { PoolClient } from "pg";
+
 interface BeatLicenseData {
   licenseId: string;
   price: number;
+  maxSales?: number | null;
   usageLimit?: number | null;
   distributionLimit?: number | null;
   allowsCommercialUse: boolean;
@@ -40,8 +41,7 @@ type SupportedLicense = {
   isExclusive: boolean;
 };
 
-const normalizeLicenseName = (name: string) =>
-  name.trim().toLowerCase();
+const normalizeLicenseName = (name: string) => name.trim().toLowerCase();
 
 /**
  * Validates license IDs and determines their actual type
@@ -77,10 +77,7 @@ const resolveSupportedLicenses = async (
   }
 
   const metadataMap = new Map<string, string>(
-    result.rows.map((row: { id: string; name: string }) => [
-      row.id,
-      row.name,
-    ]),
+    result.rows.map((row: { id: string; name: string }) => [row.id, row.name]),
   );
 
   const usedTypes = new Set<string>();
@@ -110,6 +107,14 @@ const resolveSupportedLicenses = async (
       license.price <= 0
     ) {
       throw new Error("Invalid license price.");
+    }
+
+    if (
+      license.maxSales !== undefined &&
+      license.maxSales !== null &&
+      (!Number.isInteger(license.maxSales) || license.maxSales <= 0)
+    ) {
+      throw new Error("Max sales must be a positive integer.");
     }
 
     return {
@@ -181,6 +186,9 @@ export const createBeat = async (data: CreateBeatData) => {
     for (let index = 0; index < data.licenses.length; index++) {
       const license = data.licenses[index];
       const metadata = supportedLicenses[index];
+      const effectiveMaxSales = metadata.isExclusive
+        ? 1
+        : (license.maxSales ?? null);
 
       await client.query(
         `
@@ -188,18 +196,20 @@ export const createBeat = async (data: CreateBeatData) => {
             beat_id,
             license_id,
             price,
+            max_sales,
             usage_limit,
             distribution_limit,
             allows_commercial_use,
             allows_content_id,
             is_exclusive
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         `,
         [
           beat.id,
           license.licenseId,
           license.price,
+          effectiveMaxSales,
           license.usageLimit ?? null,
           license.distributionLimit ?? null,
           license.allowsCommercialUse,
@@ -226,12 +236,18 @@ export const getPublishedBeats = async () => {
     `
       SELECT
         b.id,
+        b.producer_id,
         b.title,
         b.description,
+        b.genre_id,
+        g.name AS genre_name,
+        b.subgenre_id,
+        sg.name AS subgenre_name,
         b.bpm,
         b.musical_key,
         b.cover_image_url,
         b.preview_audio_url,
+        b.status,
         b.created_at,
 
         (
@@ -239,9 +255,6 @@ export const getPublishedBeats = async () => {
           FROM favorites f
           WHERE f.beat_id = b.id
         ) AS favorite_count,
-
-        g.name AS genre_name,
-        sg.name AS subgenre_name,
 
         COALESCE(
           NULLIF(pp.producer_name, ''),
@@ -268,19 +281,24 @@ export const getPublishedBeats = async () => {
             SELECT json_agg(
               json_build_object(
                 'id', bl.id,
+                'license_id', l.id,
+                'license_name', l.name,
                 'name', l.name,
                 'price', bl.price,
-                'usageLimit', bl.usage_limit,
-                'distributionLimit', bl.distribution_limit,
-                'allowsCommercialUse', bl.allows_commercial_use,
-                'allowsContentId', bl.allows_content_id,
-                'isExclusive', bl.is_exclusive
+                'max_sales', bl.max_sales,
+                'sold_count', bl.sold_count,
+                'usage_limit', bl.usage_limit,
+                'distribution_limit', bl.distribution_limit,
+                'allows_commercial_use', bl.allows_commercial_use,
+                'allows_content_id', bl.allows_content_id,
+                'is_exclusive', bl.is_exclusive
               )
             )
             FROM beat_licenses bl
             JOIN licenses l ON l.id = bl.license_id
             WHERE bl.beat_id = b.id
               AND bl.is_available = TRUE
+              AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
               AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
           ),
           '[]'::json
@@ -294,6 +312,7 @@ export const getPublishedBeats = async () => {
       JOIN users u ON u.id = b.producer_id
 
       WHERE b.status = 'published'
+        AND b.is_exclusively_sold = FALSE
         AND u.status = 'active'
         AND EXISTS (
           SELECT 1
@@ -301,6 +320,7 @@ export const getPublishedBeats = async () => {
           JOIN licenses l ON l.id = bl.license_id
           WHERE bl.beat_id = b.id
             AND bl.is_available = TRUE
+            AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
             AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
         )
 
@@ -365,6 +385,8 @@ export const getBeatById = async (beatId: string) => {
                 'license_id', l.id,
                 'license_name', l.name,
                 'price', bl.price,
+                'max_sales', bl.max_sales,
+                'sold_count', bl.sold_count,
                 'usage_limit', bl.usage_limit,
                 'distribution_limit', bl.distribution_limit,
                 'allows_commercial_use', bl.allows_commercial_use,
@@ -376,6 +398,7 @@ export const getBeatById = async (beatId: string) => {
             JOIN licenses l ON l.id = bl.license_id
             WHERE bl.beat_id = b.id
               AND bl.is_available = TRUE
+              AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
               AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
           ),
           '[]'::json
@@ -390,6 +413,7 @@ export const getBeatById = async (beatId: string) => {
 
       WHERE b.id = $1
         AND b.status = 'published'
+        AND b.is_exclusively_sold = FALSE
         AND u.status = 'active'
         AND EXISTS (
           SELECT 1
@@ -397,6 +421,7 @@ export const getBeatById = async (beatId: string) => {
           JOIN licenses l ON l.id = bl.license_id
           WHERE bl.beat_id = b.id
             AND bl.is_available = TRUE
+            AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
             AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
         )
 
@@ -426,7 +451,7 @@ export const updateBeat = async (
         FROM beats
         WHERE id = $1
           AND producer_id = $2
-          AND status != 'removed'
+          AND status NOT IN ('removed', 'sold_exclusive')
           AND is_exclusively_sold = FALSE
         FOR UPDATE
       `,
@@ -493,10 +518,7 @@ export const updateBeat = async (
     const beat = beatResult.rows[0];
 
     // 4. Replace moods.
-    await client.query(
-      "DELETE FROM beat_moods WHERE beat_id = $1",
-      [beatId],
-    );
+    await client.query("DELETE FROM beat_moods WHERE beat_id = $1", [beatId]);
 
     for (const moodId of data.moodIds) {
       await client.query(
@@ -515,6 +537,8 @@ export const updateBeat = async (
           bl.id,
           bl.license_id,
           bl.is_available,
+          bl.max_sales,
+          bl.sold_count,
           l.name AS license_name,
 
           EXISTS (
@@ -536,9 +560,7 @@ export const updateBeat = async (
 
     // 6. Update existing licenses.
     for (const existingLicense of existingLicenses) {
-      const licenseName = normalizeLicenseName(
-        existingLicense.license_name,
-      );
+      const licenseName = normalizeLicenseName(existingLicense.license_name);
 
       const isBasic = licenseName === "basic";
       const isExclusive = licenseName === "exclusive";
@@ -567,46 +589,81 @@ export const updateBeat = async (
 
       // Keep the actual license type consistent with database metadata.
       if (hasPurchases) {
-        // Basic remains available after purchase.
-        // Exclusive becomes unavailable after purchase.
-        await client.query(
-          `
-            UPDATE beat_licenses
-            SET
-              is_exclusive = $1,
-              is_available = $2,
-              updated_at = NOW()
-            WHERE id = $3
-          `,
-          [
-            isExclusive,
-            isBasic ? true : false,
-            existingLicense.id,
-          ],
-        );
+        if (isBasic && updatedLicense) {
+          const newMaxSales = updatedLicense.maxSales ?? null;
+
+          if (
+            newMaxSales !== null &&
+            newMaxSales < existingLicense.sold_count
+          ) {
+            throw new Error(
+              `Max sales cannot be less than already sold count (${existingLicense.sold_count}).`,
+            );
+          }
+
+          const stillAvailable =
+            newMaxSales === null || existingLicense.sold_count < newMaxSales;
+
+          await client.query(
+            `
+              UPDATE beat_licenses
+              SET
+                max_sales = $1,
+                is_exclusive = FALSE,
+                is_available = $2,
+                updated_at = NOW()
+              WHERE id = $3
+            `,
+            [newMaxSales, stillAvailable, existingLicense.id],
+          );
+        } else {
+          // Basic remains available if within sales limit; Exclusive becomes unavailable.
+          const basicStillAvailable =
+            isBasic &&
+            (existingLicense.max_sales === null ||
+              existingLicense.sold_count < existingLicense.max_sales);
+
+          await client.query(
+            `
+              UPDATE beat_licenses
+              SET
+                is_exclusive = $1,
+                is_available = $2,
+                updated_at = NOW()
+              WHERE id = $3
+            `,
+            [isExclusive, basicStillAvailable, existingLicense.id],
+          );
+        }
 
         // Purchased license terms are preserved.
         continue;
       }
 
       if (updatedLicense) {
+        const effectiveMaxSales = isExclusive
+          ? 1
+          : (updatedLicense.maxSales ?? null);
+
         // Update a license that has never been purchased.
         await client.query(
           `
             UPDATE beat_licenses
             SET
               price = $1,
-              usage_limit = $2,
-              distribution_limit = $3,
-              allows_commercial_use = $4,
-              allows_content_id = $5,
-              is_exclusive = $6,
+              max_sales = $2,
+              usage_limit = $3,
+              distribution_limit = $4,
+              allows_commercial_use = $5,
+              allows_content_id = $6,
+              is_exclusive = $7,
               is_available = TRUE,
               updated_at = NOW()
-            WHERE id = $7
+            WHERE id = $8
           `,
           [
             updatedLicense.price,
+            effectiveMaxSales,
             updatedLicense.usageLimit ?? null,
             updatedLicense.distributionLimit ?? null,
             updatedLicense.allowsCommercialUse,
@@ -641,12 +698,17 @@ export const updateBeat = async (
       );
 
       if (!alreadyExists) {
+        const effectiveMaxSales = metadata.isExclusive
+          ? 1
+          : (license.maxSales ?? null);
+
         await client.query(
           `
             INSERT INTO beat_licenses (
               beat_id,
               license_id,
               price,
+              max_sales,
               usage_limit,
               distribution_limit,
               allows_commercial_use,
@@ -654,12 +716,13 @@ export const updateBeat = async (
               is_exclusive,
               is_available
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE)
           `,
           [
             beatId,
             license.licenseId,
             license.price,
+            effectiveMaxSales,
             license.usageLimit ?? null,
             license.distributionLimit ?? null,
             license.allowsCommercialUse,
@@ -681,10 +744,7 @@ export const updateBeat = async (
   }
 };
 
-export const deleteBeat = async (
-  beatId: string,
-  producerId: string,
-) => {
+export const deleteBeat = async (beatId: string, producerId: string) => {
   const result = await pool.query(
     `
       UPDATE beats
@@ -693,7 +753,8 @@ export const deleteBeat = async (
         updated_at = NOW()
       WHERE id = $1
         AND producer_id = $2
-        AND status != 'removed'
+        AND status NOT IN ('removed', 'sold_exclusive')
+        AND is_exclusively_sold = FALSE
       RETURNING id, title, status
     `,
     [beatId, producerId],
@@ -702,10 +763,7 @@ export const deleteBeat = async (
   return result.rows[0] ?? null;
 };
 
-export const restoreBeat = async (
-  beatId: string,
-  producerId: string,
-) => {
+export const restoreBeat = async (beatId: string, producerId: string) => {
   const result = await pool.query(
     `
       UPDATE beats
@@ -715,6 +773,7 @@ export const restoreBeat = async (
       WHERE id = $1
         AND producer_id = $2
         AND status = 'removed'
+        AND is_exclusively_sold = FALSE
       RETURNING id, title, status
     `,
     [beatId, producerId],
@@ -723,10 +782,7 @@ export const restoreBeat = async (
   return result.rows[0] ?? null;
 };
 
-export const publishBeat = async (
-  beatId: string,
-  producerId: string,
-) => {
+export const publishBeat = async (beatId: string, producerId: string) => {
   const client = await pool.connect();
 
   try {
@@ -743,6 +799,7 @@ export const publishBeat = async (
         WHERE id = $1
           AND producer_id = $2
           AND status = 'draft'
+          AND is_exclusively_sold = FALSE
         FOR UPDATE
       `,
       [beatId, producerId],
@@ -779,6 +836,7 @@ export const publishBeat = async (
         JOIN licenses l ON l.id = bl.license_id
         WHERE bl.beat_id = $1
           AND bl.is_available = TRUE
+          AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
           AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
         LIMIT 1
       `,
@@ -790,7 +848,8 @@ export const publishBeat = async (
 
       return {
         success: false,
-        message: "At least one available Basic or Exclusive license is required.",
+        message:
+          "At least one available Basic or Exclusive license is required.",
       };
     }
 
@@ -832,6 +891,7 @@ export const getMyBeats = async (producerId: string) => {
         b.cover_image_url,
         b.preview_audio_url,
         b.status,
+        b.is_exclusively_sold,
         b.created_at,
         b.updated_at,
 
@@ -866,6 +926,8 @@ export const getMyBeats = async (producerId: string) => {
                 'license_id', bl.license_id,
                 'name', l.name,
                 'price', bl.price,
+                'max_sales', bl.max_sales,
+                'sold_count', bl.sold_count,
                 'usage_limit', bl.usage_limit,
                 'distribution_limit', bl.distribution_limit,
                 'allows_commercial_use', bl.allows_commercial_use,
@@ -919,10 +981,7 @@ export const getBeatForUpdate = async (
   return result.rows[0] ?? null;
 };
 
-export const unpublishBeat = async (
-  beatId: string,
-  producerId: string,
-) => {
+export const unpublishBeat = async (beatId: string, producerId: string) => {
   const client = await pool.connect();
 
   try {
@@ -935,6 +994,7 @@ export const unpublishBeat = async (
         WHERE id = $1
           AND producer_id = $2
           AND status = 'published'
+          AND is_exclusively_sold = FALSE
         FOR UPDATE
       `,
       [beatId, producerId],

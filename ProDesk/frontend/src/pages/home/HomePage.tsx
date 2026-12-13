@@ -1,11 +1,16 @@
-function HomePage() {
+
+import HeroSection from "../../components/home/HeroSection";
+import GenresSection from "../../components/home/GenresSection";
+import HowItWorks from "../../components/home/HowItWorks";
+
+const HomePage = () => {
   return (
-    <div className="p-8">
-      <h1 className="text-3xl font-bold">
-        Welcome to ProDesk
-      </h1>
+    <div className="min-h-screen bg-[#08090d]">
+      <HeroSection />
+      <GenresSection />
+      <HowItWorks />
     </div>
   );
-}
+};
 
 export default HomePage;

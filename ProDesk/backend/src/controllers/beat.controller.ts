@@ -4,6 +4,7 @@ import path from "node:path";
 import { STORAGE_ROOT, resolveStoragePath } from "../config/storage.js";
 import {
   createBeat,
+  getPublishedBeats,
   getBeatById,
   getBeatForUpdate,
   updateBeat,
@@ -14,6 +15,7 @@ import {
   unpublishBeat,
 } from "../services/beat.service.js";
 import { pool } from "../config/database.js";
+
 const isUuid = (value: unknown): value is string => {
   return (
     typeof value === "string" &&
@@ -22,6 +24,7 @@ const isUuid = (value: unknown): value is string => {
     )
   );
 };
+
 const cleanupUploadedFiles = async (files: Express.Multer.File[]) => {
   await Promise.all(
     files.map(async (file) => {
@@ -50,6 +53,7 @@ const getUploadedAudioFiles = (req: Request) => {
 
 const getStorageKey = (file: Express.Multer.File) =>
   path.relative(STORAGE_ROOT, file.path).replace(/\\/g, "/");
+
 const isOptionalString = (value: unknown): boolean => {
   return value === undefined || value === null || typeof value === "string";
 };
@@ -136,11 +140,11 @@ export const createBeatController = async (req: Request, res: Response) => {
       });
     }
 
-    if (!Number.isInteger(parsedBpm) || parsedBpm < 1 || parsedBpm > 32767) {
+    if (!Number.isInteger(parsedBpm) || parsedBpm < 1 || parsedBpm > 300) {
       await cleanupUploadedFiles(filesToCleanup);
 
       return res.status(400).json({
-        message: "BPM must be an integer between 1 and 32767.",
+        message: "BPM must be an integer between 1 and 300.",
       });
     }
 
@@ -186,6 +190,8 @@ export const createBeatController = async (req: Request, res: Response) => {
         typeof license.price !== "number" ||
         !Number.isFinite(license.price) ||
         license.price <= 0 ||
+        (license.maxSales != null &&
+          (!Number.isInteger(license.maxSales) || license.maxSales <= 0)) ||
         (license.usageLimit != null &&
           (!Number.isInteger(license.usageLimit) || license.usageLimit <= 0)) ||
         (license.distributionLimit != null &&
@@ -310,101 +316,13 @@ export const createBeatController = async (req: Request, res: Response) => {
   }
 };
 
-
 export const getBeatsController = async (req: Request, res: Response) => {
   try {
-    const result = await pool.query(
-      `
-        SELECT
-          b.id,
-          b.producer_id,
-          b.title,
-          b.description,
-          b.genre_id,
-          g.name AS genre_name,
-          b.subgenre_id,
-          s.name AS subgenre_name,
-          b.bpm,
-          b.musical_key,
-          b.cover_image_url,
-          b.preview_audio_url,
-          b.status,
-          b.created_at,
-
-          (
-            SELECT COUNT(*)::int
-            FROM favorites f
-            WHERE f.beat_id = b.id
-          ) AS favorite_count,
-
-          COALESCE(
-            NULLIF(p.producer_name, ''),
-            u.full_name
-          ) AS producer_name,
-
-          COALESCE(
-            (
-              SELECT json_agg(
-                json_build_object(
-                  'id', m.id,
-                  'name', m.name
-                )
-              )
-              FROM beat_moods bm
-              JOIN moods m ON m.id = bm.mood_id
-              WHERE bm.beat_id = b.id
-            ),
-            '[]'::json
-          ) AS moods,
-
-          COALESCE(
-            (
-              SELECT json_agg(
-                json_build_object(
-                  'id', bl.id,
-                  'license_id', l.id,
-                  'license_name', l.name,
-                  'price', bl.price,
-                  'usage_limit', bl.usage_limit,
-                  'distribution_limit', bl.distribution_limit,
-                  'allows_commercial_use', bl.allows_commercial_use,
-                  'allows_content_id', bl.allows_content_id,
-                  'is_exclusive', LOWER(TRIM(l.name)) = 'exclusive'
-                )
-              )
-              FROM beat_licenses bl
-              JOIN licenses l ON l.id = bl.license_id
-              WHERE bl.beat_id = b.id
-                AND bl.is_available = TRUE
-                AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
-            ),
-            '[]'::json
-          ) AS licenses
-
-        FROM beats b
-        JOIN genres g ON g.id = b.genre_id
-        LEFT JOIN subgenres s ON s.id = b.subgenre_id
-        LEFT JOIN producer_profiles p ON p.user_id = b.producer_id
-        JOIN users u ON u.id = b.producer_id
-
-        WHERE b.status = 'published'
-          AND u.status = 'active'
-          AND EXISTS (
-            SELECT 1
-            FROM beat_licenses bl
-            JOIN licenses l ON l.id = bl.license_id
-            WHERE bl.beat_id = b.id
-              AND bl.is_available = TRUE
-              AND LOWER(TRIM(l.name)) IN ('basic', 'exclusive')
-          )
-
-        ORDER BY b.created_at DESC
-      `,
-    );
+    const beats = await getPublishedBeats();
 
     return res.status(200).json({
       message: "Beats retrieved successfully.",
-      beats: result.rows,
+      beats,
     });
   } catch (error) {
     console.error("Get beats error:", error);
@@ -445,7 +363,6 @@ export const getBeatByIdController = async (req: Request, res: Response) => {
     });
   }
 };
-
 
 export const updateBeatController = async (req: Request, res: Response) => {
   const uploadedFiles = getUploadedAudioFiles(req);
@@ -505,7 +422,7 @@ export const updateBeatController = async (req: Request, res: Response) => {
       !isUuid(genreId) ||
       !Number.isInteger(parsedBpm) ||
       parsedBpm < 1 ||
-      parsedBpm > 32767
+      parsedBpm > 300
     ) {
       await cleanupUploadedFiles(filesToCleanup);
 
@@ -560,6 +477,8 @@ export const updateBeatController = async (req: Request, res: Response) => {
         typeof license.price !== "number" ||
         !Number.isFinite(license.price) ||
         license.price <= 0 ||
+        (license.maxSales != null &&
+          (!Number.isInteger(license.maxSales) || license.maxSales <= 0)) ||
         (license.usageLimit != null &&
           (!Number.isInteger(license.usageLimit) || license.usageLimit <= 0)) ||
         (license.distributionLimit != null &&
@@ -668,8 +587,7 @@ export const updateBeatController = async (req: Request, res: Response) => {
       : existingBeat.original_audio_storage_key;
 
     const oldPreviewAudioUrl = existingBeat.preview_audio_url;
-    const oldOriginalAudioStorageKey =
-      existingBeat.original_audio_storage_key;
+    const oldOriginalAudioStorageKey = existingBeat.original_audio_storage_key;
 
     const beat = await updateBeat(id, auth.userId, {
       title: title.trim(),
@@ -737,10 +655,7 @@ export const updateBeatController = async (req: Request, res: Response) => {
       await cleanupUploadedFiles([uploadedFiles.original]);
     }
 
-    const {
-      original_audio_storage_key,
-      ...safeBeat
-    } = beat;
+    const { original_audio_storage_key, ...safeBeat } = beat;
 
     return res.status(200).json({
       message: "Beat updated successfully.",
@@ -753,6 +668,15 @@ export const updateBeatController = async (req: Request, res: Response) => {
     }
 
     console.error("Update beat error:", error);
+
+    if (
+      error instanceof Error &&
+      error.message.startsWith("Max sales cannot be less")
+    ) {
+      return res.status(400).json({
+        message: error.message,
+      });
+    }
 
     return res.status(500).json({
       message: "Failed to update beat.",
@@ -823,6 +747,7 @@ export const restoreBeatController = async (req: Request, res: Response) => {
     });
   }
 };
+
 export const getMyBeatsController = async (req: Request, res: Response) => {
   try {
     const auth = res.locals.auth;
@@ -841,6 +766,7 @@ export const getMyBeatsController = async (req: Request, res: Response) => {
     });
   }
 };
+
 export const publishBeatController = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -872,6 +798,7 @@ export const publishBeatController = async (req: Request, res: Response) => {
     });
   }
 };
+
 export const unpublishBeatController = async (
   req: Request,
   res: Response,

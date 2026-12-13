@@ -1,22 +1,18 @@
-import { Outlet } from 'react-router-dom';
-
-import Header from '../components/layout/Header';
-import Footer from '../components/layout/Footer';
-
-function MainLayout() {
+import { Outlet } from "react-router-dom";
+import Navbar from "../components/home/Navbar";
+import Footer from "../components/layout/Footer";
+const MainLayout = () => {
   return (
-    <div className="flex min-h-screen flex-col bg-zinc-950 text-white">
+    <div dir="rtl" className="min-h-screen bg-[#08090d] text-white">
+      <Navbar />
 
-      <Header />
-
-      <main className="flex-1">
+      <main>
         <Outlet />
       </main>
 
       <Footer />
-
     </div>
   );
-}
+};
 
 export default MainLayout;

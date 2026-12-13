@@ -1,4 +1,3 @@
-
 import { pool } from "../config/database.js";
 
 export const getOrCreateCart = async (artistId: string) => {
@@ -30,9 +29,12 @@ export const addToCart = async (data: AddToCartData) => {
       SELECT
         b.id,
         b.status,
+        b.is_exclusively_sold,
         bl.id AS beat_license_id,
         bl.is_available,
-        bl.is_exclusive
+        bl.is_exclusive,
+        bl.max_sales,
+        bl.sold_count
       FROM beats b
       JOIN beat_licenses bl
         ON bl.beat_id = b.id
@@ -51,10 +53,17 @@ export const addToCart = async (data: AddToCartData) => {
 
   const beat = beatResult.rows[0];
 
-  if (beat.status !== "published" || !beat.is_available) {
+  if (
+    beat.status !== "published" ||
+    beat.is_exclusively_sold ||
+    !beat.is_available ||
+    (!beat.is_exclusive &&
+      beat.max_sales !== null &&
+      beat.sold_count >= beat.max_sales)
+  ) {
     return {
       success: false,
-      message: "This beat is not available for purchase.",
+      message: "This beat or license is not available for purchase.",
     };
   }
 
@@ -105,7 +114,7 @@ export const addToCart = async (data: AddToCartData) => {
 export const getCartItems = async (artistId: string) => {
   const cart = await getOrCreateCart(artistId);
 
-  // Remove unavailable or unpublished beats from the cart.
+  // Remove unavailable, sold-out, or unpublished beats from the cart.
   await pool.query(
     `
       DELETE FROM cart_items ci
@@ -116,6 +125,12 @@ export const getCartItems = async (artistId: string) => {
         AND (
           bl.is_available = FALSE
           OR b.status <> 'published'
+          OR b.is_exclusively_sold = TRUE
+          OR (
+            bl.is_exclusive = FALSE
+            AND bl.max_sales IS NOT NULL
+            AND bl.sold_count >= bl.max_sales
+          )
         )
     `,
     [cart.id],
@@ -144,6 +159,8 @@ export const getCartItems = async (artistId: string) => {
 
         bl.id AS beat_license_id,
         bl.price,
+        bl.max_sales,
+        bl.sold_count,
         bl.is_exclusive,
 
         l.name AS license_name
@@ -168,6 +185,8 @@ export const getCartItems = async (artistId: string) => {
       WHERE ci.cart_id = $1
         AND bl.is_available = TRUE
         AND b.status = 'published'
+        AND b.is_exclusively_sold = FALSE
+        AND (bl.max_sales IS NULL OR bl.sold_count < bl.max_sales)
 
       ORDER BY ci.added_at DESC
     `,
